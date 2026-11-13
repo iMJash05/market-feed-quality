@@ -1,0 +1,6 @@
+websockets>=13
+keyring>=24
+numpy>=2
+pandas>=2
+matplotlib>=3.8
+pytest>=8
