@@ -71,6 +71,31 @@ def corrected_arrival_ms(arr_ns, events):
     return arr_ns / 1e6 + off * 1000.0
 
 
+MINUTE_GAP_S = 150        # once-a-minute log entries further apart than this: recorder not running
+
+
+def _minute_marks(events):
+    return [e["t_ns"] for e in events if e["event"] in ("recorder-start", "minute", "recorder-stop")]
+
+
+def alive_seconds(events):
+    """IST seconds of the day during which the recorder was demonstrably running."""
+    marks = _minute_marks(events)
+    if len(marks) < 2:
+        return None
+    sec = ist_seconds(marks)
+    parts = [np.arange(int(a), int(b) + 1) for a, b in zip(sec, sec[1:]) if 0 <= b - a <= MINUTE_GAP_S]
+    return np.unique(np.concatenate(parts)) if parts else None
+
+
+def recorder_gaps(events):
+    """Stretches with no recorder log (PC asleep or off), as IST HH:MM pairs."""
+    marks = _minute_marks(events)
+    sec = ist_seconds(marks)
+    fmt = lambda s: f"{int(s) // 3600:02d}:{int(s) % 3600 // 60:02d}"
+    return [[fmt(a), fmt(b)] for a, b in zip(sec, sec[1:]) if b - a > MINUTE_GAP_S]
+
+
 def connect_times(events):
     return [e["t_ns"] for e in events if e["event"] == "connected"]
 
@@ -148,9 +173,15 @@ def day_report(day_dir):
     rep["ticks_per_instrument"] = pct(counts.to_numpy(), qs=(10, 50, 90, 99))
 
     # --- feed-wide silences: whole seconds in market hours with no tick at all -----
+    # Only seconds when the recorder itself was alive count: a gap in its once-a-minute log
+    # means this PC was asleep or off, which says nothing about the feed.
+    alive = alive_seconds(events)
+    rep["recorder_gaps"] = recorder_gaps(events)
     secs = np.unique(np.floor(sec[market]).astype(int))
     if secs.size:
         span = np.arange(max(OPEN_S, secs.min()), min(CLOSE_S, secs.max() + 1))
+        if alive is not None:
+            span = np.intersect1d(span, alive)
         silent = np.setdiff1d(span, secs)
         runs = np.split(silent, np.where(np.diff(silent) != 1)[0] + 1) if silent.size else []
         rep["silent_seconds"] = int(silent.size)
@@ -164,6 +195,7 @@ def day_report(day_dir):
     # --- connection and frame health --------------------------------------------------
     rep["disconnects"] = [{k: e.get(k) for k in ("t_ns", "error", "retry_in_s")}
                           for e in events if e["event"] == "disconnected"]
+    rep["stalls"] = [{k: e.get(k) for k in ("t_ns", "silent_s")} for e in events if e["event"] == "stall"]
     rep["auth_refusals"] = sum(e["event"] == "auth-refused" for e in events)
     minutes = [e for e in events if e["event"] == "minute"]
     if minutes:
