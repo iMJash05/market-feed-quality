@@ -71,3 +71,48 @@ def test_records_ticks_and_odd_frames():
         events = [json.loads(line)["event"] for line in open(day / "events.jsonl")]
         assert "connected" in events and "clock" in events and events[-1] == "recorder-stop"
         assert ws.sent[0]["instruments"] == ["NSE:2885", "NSE:11536", "NSE:99"]
+
+
+def test_silent_socket_is_reconnected():
+    """A socket that goes quiet during trading hours (no close frame, no error) must be
+    abandoned and reopened, not waited on forever."""
+    sockets = []
+
+    def connect(url, token):
+        ws = FakeWS([double({"instrument": "1", "data": {"ltp": 10}})])
+        sockets.append(ws)
+        return ws
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = Recorder(tmp, "wss://fake", lambda: "tok", ["1"], session=lambda: True,
+                       sample_clock=lambda: {"offset_s": 0.0}, connect=connect,
+                       live=lambda: True, stall_s=0.3)
+        rec.start()
+        deadline = time.time() + 8
+        while len(sockets) < 2 and time.time() < deadline:
+            time.sleep(0.05)
+        rec.stop()
+        assert len(sockets) >= 2
+        day = next(Path(tmp).iterdir())
+        events = [json.loads(line) for line in open(day / "events.jsonl")]
+        kinds = [e["event"] for e in events]
+        assert "stall" in kinds
+        assert any(e["event"] == "disconnected" and "FeedStalled" in e["error"] for e in events)
+
+
+def test_quiet_outside_trading_hours_is_not_a_stall():
+    sockets = []
+
+    def connect(url, token):
+        ws = FakeWS([])
+        sockets.append(ws)
+        return ws
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = Recorder(tmp, "wss://fake", lambda: "tok", ["1"], session=lambda: True,
+                       sample_clock=lambda: {"offset_s": 0.0}, connect=connect,
+                       live=lambda: False, stall_s=0.2)
+        rec.start()
+        time.sleep(1.0)
+        rec.stop()
+        assert len(sockets) == 1

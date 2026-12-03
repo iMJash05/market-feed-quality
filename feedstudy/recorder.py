@@ -39,6 +39,8 @@ FLUSH_S = 5.0
 STATS_S = 60.0
 CLOCK_S = 15 * 60.0
 MIN_FREE_BYTES = 5 * 1024 ** 3
+STALL_S = 60.0                 # no frame for this long while the market is trading -> reconnect
+LIVE = ((9, 15), (15, 30))     # continuous trading (IST): the feed is never quiet for a minute here
 
 
 def in_session(now=None):
@@ -47,6 +49,20 @@ def in_session(now=None):
         return False
     t = (now.hour, now.minute)
     return OPEN <= t < CLOSE
+
+
+def in_live_market(now=None):
+    now = now or datetime.now(IST)
+    if now.weekday() >= 5:
+        return False
+    t = (now.hour, now.minute)
+    return LIVE[0] <= t < LIVE[1]
+
+
+class FeedStalled(Exception):
+    """The socket is open but nothing has arrived for STALL_S during trading hours.
+    Seen live on 2026-11-19 after the PC slept: the connection went silent with no close
+    frame and no error, and the recorder waited 80 minutes for data that never came."""
 
 
 class _DayFiles:
@@ -77,12 +93,15 @@ class _DayFiles:
 
 class Recorder:
     def __init__(self, out_root, url, get_token, tokens, *, session=in_session,
-                 sample_clock=clock.best_offset, connect=None):
+                 sample_clock=clock.best_offset, connect=None, live=in_live_market,
+                 stall_s=STALL_S):
         self.out_root = Path(out_root)
         self.url = url
         self.get_token = get_token            # () -> token or None, re-read on every connect
         self.tokens = list(dict.fromkeys(str(t) for t in tokens))
         self.session = session
+        self.live = live                      # () -> True while silence means a dead socket
+        self.stall_s = stall_s
         self.sample_clock = sample_clock
         self._connect = connect               # injectable for tests
         self.queue = deque()
@@ -149,11 +168,17 @@ class Recorder:
                                messages=len(messages))
                     attempt = 0
                     q = self.queue
+                    last_rx = time.monotonic()
                     while not self.halt.is_set() and self.session():
                         try:
                             raw = ws.recv(timeout=1.0)
                         except TimeoutError:
+                            silent = time.monotonic() - last_rx
+                            if silent >= self.stall_s and self.live():
+                                self.event("stall", conn=conn_no, silent_s=round(silent, 1))
+                                raise FeedStalled(f"no frames for {silent:.0f} s")
                             continue
+                        last_rx = time.monotonic()
                         seq += 1
                         if len(q) < QUEUE_MAX:
                             q.append((time.time_ns(), time.monotonic_ns(), conn_no, seq, raw))
