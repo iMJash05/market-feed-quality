@@ -36,3 +36,34 @@ def test_each_detector_catches_its_fault():
     assert recall[("freeze", "stale")] == 1.0
     assert recall[("spike", "jump")] == 1.0
     assert recall[("replay", "regress")] >= 0.9     # a replay of the same ms can tie
+
+
+def _messy(seed=4):
+    """A synthetic feed with everything the detectors react to: bursts, silences, spikes,
+    zero and negative prices, missing and out-of-order broker timestamps."""
+    rng = np.random.default_rng(seed)
+    df = synthetic(n_tokens=12, seconds=1200, rate=1.5, seed=seed)
+    n = len(df)
+    i = rng.choice(n, 40, replace=False)
+    df.loc[i[:15], "ltp"] *= rng.choice([1.3, 0.7], 15)
+    df.loc[i[15:18], "ltp"] = 0.0
+    df.loc[i[18:20], "ltp"] = -1.0
+    df.loc[i[20:30], "broker_ms"] = np.nan
+    df.loc[i[30:], "broker_ms"] -= 5000
+    quiet = (df["token"] == 3) & (df["arr_ns"] > df["arr_ns"].iloc[n // 2])
+    df = df[~(quiet & (df["arr_ns"] < df["arr_ns"].iloc[n // 2] + 200e9))]
+    return df.reset_index(drop=True)
+
+
+def test_fast_detectors_match_the_reference_loops():
+    from tests import reference_detectors as ref
+    for name, df in (("clean", synthetic()), ("messy4", _messy(4)), ("messy9", _messy(9))):
+        cols = [faults._frame(df)[c].to_numpy() for c in ("t", "token", "price", "broker_ms")]
+        for fast, slow in ((faults.StaleDetector(), ref.StaleDetector()),
+                           (faults.JumpDetector(), ref.JumpDetector()),
+                           (faults.RegressDetector(), ref.RegressDetector())):
+            got, want = fast.run(*cols), slow.run(*cols)
+            assert len(got) == len(want), fast.name
+            assert all(a[1] == b[1] and abs(a[0] - b[0]) < 1e-6 for a, b in zip(got, want)), fast.name
+        if name != "clean":                     # the messy feeds must actually exercise the alarms
+            assert faults.JumpDetector().run(*cols) and faults.RegressDetector().run(*cols)
